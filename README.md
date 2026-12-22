@@ -1,3 +1,10 @@
+## Fork 同步记录 · 2026-12-22
+
+- 同步前的 Fork 提交为 [`47f943859bef60e4160492346772ded9b24f765a`](https://github.com/deepseek-ai/deepseek-harness/commit/47f943859bef60e4160492346772ded9b24f765a)。
+- 本次更新区间内未确认可用的稳定版本标签，保留同步前的提交作为回溯点。
+
+----
+
 # DeepSeek Harness
 
 English | [中文](README.zh.md)
