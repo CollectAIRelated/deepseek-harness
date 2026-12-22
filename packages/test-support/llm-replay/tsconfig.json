@@ -9,22 +9,28 @@
   ],
   "references": [
     {
+      "path": "../../util/brand"
+    },
+    {
       "path": "../../../vendor/cosmokit"
     },
     {
       "path": "../../../vendor/cordis"
     },
     {
-      "path": "../../compaction/compaction"
+      "path": "../../compaction/compaction/tsconfig.host.json"
     },
     {
       "path": "../../llm/llm"
     },
     {
+      "path": "../../llm/deepseek-llm-api-extensions"
+    },
+    {
       "path": "../../core/session"
     },
     {
-      "path": "../../runtime-diagnostics/invariants"
+      "path": "../../session/session-format-catalog"
     }
   ]
 }

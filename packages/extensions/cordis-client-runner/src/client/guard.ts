@@ -1,21 +1,13 @@
 /**
- * The browser twin of the tool-cordis context facade: a whitelist of
- * lifecycle-safe verbs plus optional `ctx.get()` lookup and declared-service
- * property access, with
- * framework internals withheld and Context-valued returns denied. Two seats
- * carry extra machinery: `slots`, where the register proxy assigns the
- * shadowing priority and ledgers the registration — invoking the service with
- * the traced receiver so the effect lands on the CALLING plugin's fiber
- * (SlotRegistry.register must stay a prototype method for exactly that
- * reason) — and `theme`, whose override source is pinned to the package id.
- *
- * This is API discipline, not a security boundary: a dynamic package's code is
- * as trusted as the host process that accepted its definition.
+ * Limits dynamic plugins to declared services and allowed lifecycle operations. Trace slot calls through
+ * the calling plugin's context for disposal and bind theme overrides to its ID. This API assumes trusted
+ * code.
+ * @see [Lifecycle boundaries](../../README.md#lifecycle-boundaries)
  */
 
 import { Context } from '@deepseek-ai/cordis'
 import type { DynamicCordisPackage } from '@deepseek-ai/dsh-api-remotes/client'
-import type { SlotRegistry } from '@deepseek-ai/dsh-client-runtime/client'
+import type { SlotRegistry } from '@deepseek-ai/dsh-client-ui-renderer/client'
 import type { ThemeRuntime } from '@deepseek-ai/dsh-client-ui-theme/client'
 
 /** Facade verbs beyond declared services (host CTX_VERBS twin). */
@@ -24,9 +16,9 @@ const CTX_VERBS = new Set([
 ])
 const TIMER_VERBS = new Set(['timeout', 'interval', 'setTimeout', 'setInterval', 'throttle', 'debounce'])
 
-/** One package's slot-registration ledger row (contribution projection source). */
+/** One package's Slot or Factory registration ledger row (contribution projection source). */
 export interface DynamicCordisSlotLedgerRow {
-  /** Target slot name. */
+  /** Target Slot name, or `factory:<name>` for a Factory definition. */
   slot: string
   /** The assigned shadowing priority (globally unique — how winners are matched back to packages). */
   priority: number | undefined
@@ -36,7 +28,7 @@ export interface DynamicCordisSlotLedgerRow {
 export interface DynamicCordisGuardEnv {
   /** The dispatched Package row. */
   pkg: DynamicCordisPackage
-  /** Ledger sink: every slot registration this package makes. */
+  /** Ledger sink: every Slot or Factory registration this package makes. */
   ledger: DynamicCordisSlotLedgerRow[]
   /**
    * Ownership index sink: the component object seated in a slot, so a later
@@ -71,10 +63,10 @@ function denyContext(value: unknown, service: string, env: DynamicCordisGuardEnv
 function guardedService(service: object, name: string, env: DynamicCordisGuardEnv): unknown {
   return new Proxy(service, {
     get(target, prop) {
-      const value = Reflect.get(target, prop, target) as unknown
+      const value: unknown = Reflect.get(target, prop, target)
       if (typeof value !== 'function') return denyContext(value, name, env)
       return (...args: unknown[]): unknown => {
-        const result = Reflect.apply(value, target, args) as unknown
+        const result: unknown = Reflect.apply(value, target, args)
         if (result instanceof Promise) return result.then(resolved => denyContext(resolved, name, env))
         return denyContext(result, name, env)
       }
@@ -91,13 +83,13 @@ interface ErasedSlotOptions {
 
 /**
  * The slots seat: automatic shadowing priority and ledger recording around the
- * traced service's own register.
+ * traced service's own Slot and Factory registration methods.
  */
 function guardedSlots(slots: SlotRegistry, env: DynamicCordisGuardEnv): unknown {
   return new Proxy(slots, {
     get(target, prop) {
-      const value = Reflect.get(target, prop, target) as unknown
-      if (prop !== 'register') {
+      const value: unknown = Reflect.get(target, prop, target)
+      if (prop !== 'register' && prop !== 'registerFactory') {
         if (typeof value !== 'function') return denyContext(value, 'slots', env)
         return (...args: unknown[]): unknown => denyContext(Reflect.apply(value, target, args), 'slots', env)
       }
@@ -108,7 +100,13 @@ function guardedSlots(slots: SlotRegistry, env: DynamicCordisGuardEnv): unknown 
         const options = { ...rawOptions as ErasedSlotOptions }
         const slot = options.name
         if (typeof slot !== 'string' || slot.length === 0) {
-          return rejectGuard(env, 'slots.register options need a string `name` (the target slot key)')
+          return rejectGuard(env, `slots.${prop} options need a string \`name\``)
+        }
+        if (prop === 'registerFactory') {
+          const dispose = Reflect.apply(value as (...args: unknown[]) => unknown, target, [options, component])
+          env.ledger.push({ slot: `factory:${slot}`, priority: undefined })
+          env.claim(component)
+          return dispose
         }
         if (slot === 'tool.view.cordis') {
           if (options.key !== 'self') {
@@ -124,7 +122,7 @@ function guardedSlots(slots: SlotRegistry, env: DynamicCordisGuardEnv): unknown 
           priority = env.allocatePriority()
           options.priority = priority
         }
-        const register = Reflect.get(target, 'register', target) as unknown as (opts: object, comp: unknown) => () => void
+        const register = Reflect.get(target, 'register', target) as (opts: object, comp: unknown) => () => void
         const dispose = register.call(target, options, component)
         env.ledger.push({ slot, priority })
         // After the registry accepted it: a rejected registration seats no entry,
@@ -149,10 +147,10 @@ function guardedTheme(theme: ThemeRuntime, env: DynamicCordisGuardEnv, ctx: Cont
   return new Proxy(theme, {
     get(target, prop) {
       if (prop !== 'overrideTokens') {
-        const value = Reflect.get(target, prop, target) as unknown
+        const value: unknown = Reflect.get(target, prop, target)
         if (typeof value !== 'function') return denyContext(value, 'theme', env)
         return (...args: unknown[]): unknown => {
-          const result = Reflect.apply(value, target, args) as unknown
+          const result: unknown = Reflect.apply(value, target, args)
           if (result instanceof Promise) return result.then(resolved => denyContext(resolved, 'theme', env))
           return denyContext(result, 'theme', env)
         }
@@ -229,7 +227,7 @@ export function dynamicCordisContext(ctx: Context, env: DynamicCordisGuardEnv): 
     has: (_target, prop) => prop === 'get'
       || (typeof prop === 'string'
         && ((CTX_VERBS.has(prop) && (!TIMER_VERBS.has(prop) || declared.has('timer'))) || declared.has(prop))),
-  }) as unknown as Context
+  }) as Context
 }
 
 function rejectGuard(env: DynamicCordisGuardEnv, message: string): never {

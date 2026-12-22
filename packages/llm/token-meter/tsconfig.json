@@ -21,16 +21,22 @@
       "path": "../../llm/llm"
     },
     {
+      "path": "../../llm/llm-retry"
+    },
+    {
       "path": "../../core/session"
     },
     {
-      "path": "../../compaction/compaction"
+      "path": "../../core/session-store"
+    },
+    {
+      "path": "../../compaction/compaction/tsconfig.host.json"
     },
     {
       "path": "../../session/session-projection"
     },
     {
-      "path": "../../runtime-diagnostics/invariants"
+      "path": "../../compaction/compaction-image-offload"
     }
   ]
 }

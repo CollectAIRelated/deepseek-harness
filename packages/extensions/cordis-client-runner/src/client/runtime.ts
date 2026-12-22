@@ -1,27 +1,17 @@
 /**
- * Per-package browser lifecycle: evaluate the closure, wrap `apply` in the guard
- * facade, seat a ready-made factory in the module table, and create a loader
- * entry — so dynamic packages ride the exact machinery static plugins do
- * (activation gating on inject, fiber-effect cleanup, status projection). Unload
- * = loader entry removal (fiber disposal cascades slot entries and facade
- * effects) + factory invalidation + style removal.
- *
- * The engine answers its caller: `load` resolves with what this page ended up
- * with, which is what the run orchestration reports back to the host. Loads
- * converge by Plugin Run ID against live state, not history: loading the exact
- * activation this page already runs is a no-op that still answers, another run
- * replaces it, and the same Package after a retract loads afresh. Per-Plugin
- * serialization keeps a second request from interleaving with one in flight.
+ * Serializes browser activation per plugin. A repeated live run ID reuses its instance. Replacement and
+ * retraction must release the Loader entry, module factory and styles before another load.
+ * @see [Lifecycle boundaries](../../README.md#lifecycle-boundaries)
  */
 
 import type { Context } from '@deepseek-ai/cordis'
 import type { Loader } from '@deepseek-ai/cordis-plugin-loader'
 import type {
   CordisDynamicPackageId, CordisDynamicPluginId, CordisDynamicPluginRunId, DynamicCordisPackage,
+  SessionId,
 } from '@deepseek-ai/dsh-api-remotes/client'
-import type { SessionId } from '@deepseek-ai/dsh-client-connection/client'
 import type { ClientModuleSystem } from '@deepseek-ai/dsh-client-modules/client'
-import type { SlotRegistry } from '@deepseek-ai/dsh-client-runtime/client'
+import type { SlotRegistry } from '@deepseek-ai/dsh-client-ui-renderer/client'
 import { DynamicCordisStyles, evaluateClientHalf, DYNAMIC_CLIENT_REDIRECTS } from './evaluator.ts'
 import type { DynamicCordisEvaluatedPlugin } from './evaluator.ts'
 import { dynamicCordisContext } from './guard.ts'
@@ -167,7 +157,7 @@ export interface DynamicCordisLivePackage {
   pluginRunId: CordisDynamicPluginRunId
   /** Label from the define call. */
   name: string
-  /** Slot names this package registered into here. */
+  /** Slot names and `factory:<name>` definitions this package registered here. */
   slots: string[]
   /** Live injected-style tag count. */
   styleCount: number
@@ -451,7 +441,9 @@ export class DynamicCordisPackageRunner {
     this.failures.delete(id)
     // Entry removal disposes the fiber (slot entries and facade effects
     // cascade); the factory invalidation makes a later re-load legal.
-    await this.env.loader.remove(entryId)
+    const disposal = this.env.loader.resolve(entryId).fiber?.dispose()
+    this.env.loader.remove(entryId)
+    await disposal
     this.env.modules.invalidate(moduleIdOf(id))
     styles.dispose()
   }
@@ -502,6 +494,9 @@ export function errorDetails(error: unknown): CordisErrorDetails {
 function renderFailureMessage(slot: string, message: string): string {
   const redirect = Object.entries(DYNAMIC_CLIENT_REDIRECTS)
     .find(([name, text]) => message.includes(name) && !message.includes(text))?.[1]
-  return `your entry in slot "${slot}" crashed while React rendered it: ${message}`
+  const subject = slot.startsWith('factory:')
+    ? `your component in Factory "${slot.slice('factory:'.length)}"`
+    : `your entry in slot "${slot}"`
+  return `${subject} crashed while React rendered it: ${message}`
     + (redirect === undefined ? '' : `\n${redirect}`)
 }

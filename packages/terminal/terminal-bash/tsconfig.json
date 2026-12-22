@@ -18,10 +18,16 @@
       "path": "../../../vendor/schemastery"
     },
     {
+      "path": "../../shell/pwsh-local"
+    },
+    {
       "path": "../../core/agent"
     },
     {
       "path": "../../core/session"
+    },
+    {
+      "path": "../../core/session-store"
     },
     {
       "path": "../terminal"
@@ -36,7 +42,10 @@
       "path": "../../subprocess/subprocess"
     },
     {
-      "path": "../../runtime-diagnostics/invariants"
+      "path": "../../util/lazy-require"
+    },
+    {
+      "path": "../../session/working-directory"
     }
   ]
 }

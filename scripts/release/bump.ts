@@ -3,7 +3,8 @@
  * readable from the repository rather than derived inside CI
  * ([rationale](../../.agents/notes/implemented/process/2026-08-10-npm-release-sequences.md)).
  *
- * The dsh family shares one version across its members and the workspace root:
+ * The dsh family shares one version across its publishable members, private
+ * package manifests, and the workspace root:
  * `major`, `minor`, `patch`, or an explicit `x.y.z` (including a prerelease such
  * as `0.0.1-rc.1`). The vendored family has one version line per package, but
  * every release advances and publishes the complete family so the next release
@@ -14,22 +15,11 @@
  * the tag after the commit merges. CI never writes to the repository.
  */
 
-import { readFileSync, writeFileSync } from 'node:fs'
-import { join, matchesGlob } from 'node:path'
+import { globSync, readFileSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { parseArgs } from 'node:util'
 import { releaseFamily, type ReleaseFamily, type ReleaseMember } from './families.ts'
-import { capture, isEntry } from './process.ts'
-
-/** Files npm publishes whether or not `files` lists them. */
-const ALWAYS_PUBLISHED = ['package.json', 'README*', 'LICENSE*', 'LICENCE*'] as const
-
-/**
- * Inputs that decide what a built payload contains. A package whose `files`
- * selects `lib/` publishes build output that git does not track, so a change to
- * the sources or the build configuration changes the tarball while no published
- * path appears in the diff.
- */
-const BUILD_INPUTS = ['src/**', 'tsconfig*.json', 'tsdown.config.*', 'build.config.*'] as const
+import { capture, isEntry, pnpmCommand } from './process.ts'
 
 /** Release types the dsh family accepts besides an explicit version. */
 const RELEASE_TYPES = ['major', 'minor', 'patch'] as const
@@ -39,16 +29,22 @@ const ROOT_MANIFEST = 'package.json'
 
 /** One manifest the bump rewrites, and the tag its new version will carry. */
 interface PlannedVersion {
+  readonly manifestPath: string
+  readonly label: string
+  readonly from: string
+  readonly to: string
+  /** The tag this version publishes from, or undefined for a non-published manifest. */
+  readonly tag: string | undefined
+}
+
+/** One private dsh workspace whose version follows the publishable family. */
+interface PrivateDshVersion {
   /** Repository-relative manifest path. */
   readonly manifestPath: string
-  /** Label for the log line. */
+  /** Package directory used in bump output. */
   readonly label: string
-  /** The version the manifest currently carries. */
-  readonly from: string
-  /** The version to write. */
-  readonly to: string
-  /** The tag this version publishes from, or undefined for the workspace root. */
-  readonly tag: string | undefined
+  /** Current manifest version. */
+  readonly version: string
 }
 
 /**
@@ -154,7 +150,7 @@ function nextSharedVersion(current: string, request: string): string {
  * `4.0.1-rc.1` leaves `4.0.1` free, so the next stable version is `4.0.1`
  * rather than `4.0.2`, and a second prerelease keeps those numbers too.
  * @param current - the package's manifest version.
- * @param tagged - the version its newest tag names, when it has one.
+ * @param tagged - the version it carried at the last vendor release, when it had one.
  * @param prerelease - prerelease identifier to append, for a rehearsal publication.
  * @returns The target version.
  */
@@ -179,30 +175,15 @@ export function nextVendorVersion(
 }
 
 /**
- * Whether a repository-relative path reaches the member's published payload.
- * @param member - the member the path belongs to.
- * @param path - repository-relative path.
- * @returns True when `files`, npm's always-published set, or a build input selects it.
- */
-export function reachesPayload(member: ReleaseMember, path: string): boolean {
-  const relative = path.slice(member.directory.length + 1)
-  const files = member.manifest.files
-  const selected = Array.isArray(files) ? files.filter((entry): entry is string => typeof entry === 'string') : []
-  const built = selected.some(pattern => pattern.startsWith('lib'))
-  const patterns = [...ALWAYS_PUBLISHED, ...selected, ...built ? BUILD_INPUTS : []]
-  return patterns.some(pattern =>
-    matchesGlob(relative, pattern) || matchesGlob(relative, `${pattern}/**`) || relative === pattern)
-}
-
-/**
  * The newest version a member tagged.
  * @param family - the member's family.
+ * @param root - the repository root.
  * @param member - the member.
  * @returns The version, or undefined when the member has no release tag.
  */
-function lastTaggedVersion(family: ReleaseFamily, member: ReleaseMember): string | undefined {
+function lastTaggedVersion(family: ReleaseFamily, root: string, member: ReleaseMember): string | undefined {
   const prefix = family.tagPrefixFor(member)
-  const versions = capture('git', ['tag', '--list', `${prefix}*`])
+  const versions = capture('git', ['tag', '--list', `${prefix}*`], { cwd: root })
     .split('\n').filter(line => line !== '').map(tag => tag.slice(prefix.length))
   if (versions.length === 0) return undefined
   return versions.reduce((newest, candidate) => compareVersions(candidate, newest) > 0 ? candidate : newest)
@@ -236,14 +217,43 @@ function rootVersion(root: string): string {
 }
 
 /**
- * Plan the dsh family's rewrite: one version for every member and the root.
+ * Discover private package and application manifests that share the dsh version
+ * without joining its publish set.
+ * @param root - repository root.
+ * @returns Private workspace manifests sorted by path.
+ */
+function privateDshVersions(root: string): PrivateDshVersion[] {
+  return globSync(['apps/*/package.json', 'packages/*/*/package.json'], { cwd: root })
+    .map(path => path.replaceAll('\\', '/'))
+    .sort()
+    .flatMap((manifestPath) => {
+      const parsed: unknown = JSON.parse(readFileSync(join(root, manifestPath), 'utf8'))
+      if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new Error(`${manifestPath} is not a JSON object`)
+      }
+      const manifest = parsed as Record<string, unknown>
+      if (manifest.private !== true) return []
+      if (typeof manifest.version !== 'string') {
+        throw new Error(`${manifestPath} must declare a string version`)
+      }
+      return [{
+        manifestPath,
+        label: manifestPath.slice(0, -'/package.json'.length),
+        version: manifest.version,
+      }]
+    })
+}
+
+/**
+ * Plan the dsh family's rewrite: one version for every publishable member,
+ * private package, and the root.
  * @param family - the dsh family.
  * @param root - repository root.
  * @param members - the family's members.
  * @param request - `major`, `minor`, `patch`, or an explicit version.
  * @returns The manifests to rewrite and the shared target version.
  */
-function planShared(
+export function planShared(
   family: ReleaseFamily,
   root: string,
   members: readonly ReleaseMember[],
@@ -259,35 +269,77 @@ function planShared(
   ]
   for (const member of members) {
     planned.push({
-      manifestPath: join(member.directory, 'package.json'),
+      manifestPath: `${member.directory}/package.json`,
       label: member.directory,
       from: member.version,
       to: version,
       tag: family.tagFor({ ...member, version }),
     })
   }
+  const publishableManifests = new Set(members.map(member => `${member.directory}/package.json`))
+  for (const entry of privateDshVersions(root)) {
+    if (publishableManifests.has(entry.manifestPath)) continue
+    planned.push({
+      manifestPath: entry.manifestPath,
+      label: entry.label,
+      from: entry.version,
+      to: version,
+      tag: undefined,
+    })
+  }
   return { planned, version }
+}
+
+/** The vendored package whose tag marks a vendor release. */
+const VENDOR_RELEASE_PACKAGE = '@deepseek-ai/cordis'
+
+/**
+ * Each member's version at the last vendor release: the commit of the newest
+ * tag of {@link VENDOR_RELEASE_PACKAGE}. Other members' own tags are not read.
+ * @param family - the vendored family.
+ * @param root - the repository root.
+ * @param members - the family's members.
+ * @returns Member directory to its version there; a member absent there has none.
+ */
+function releasedVersions(family: ReleaseFamily, root: string, members: readonly ReleaseMember[]): Map<string, string> {
+  const released = new Map<string, string>()
+  const anchor = members.find(member => member.name === VENDOR_RELEASE_PACKAGE)
+  const version = anchor === undefined ? undefined : lastTaggedVersion(family, root, anchor)
+  if (anchor === undefined || version === undefined) return released
+  const tag = family.tagFor({ ...anchor, version })
+  const manifests = members.map(member => `${member.directory}/package.json`)
+  const present = new Set(capture('git', ['ls-tree', '-r', '--name-only', tag, '--', ...manifests], { cwd: root }).split('\n'))
+  for (const member of members) {
+    const path = `${member.directory}/package.json`
+    if (!present.has(path)) continue
+    const manifest = JSON.parse(capture('git', ['show', `${tag}:${path}`], { cwd: root })) as { version?: unknown }
+    if (typeof manifest.version === 'string') released.set(member.directory, manifest.version)
+  }
+  return released
 }
 
 /**
  * Plan the vendored family's rewrite: every package advances together while
  * retaining its own version line and tag.
  * @param family - the vendored family.
+ * @param root - the repository root.
  * @param members - the family's members.
  * @param prerelease - prerelease identifier to append, for a rehearsal publication.
  * @returns The manifests to rewrite.
  */
-function planPerPackage(
+export function planPerPackage(
   family: ReleaseFamily,
+  root: string,
   members: readonly ReleaseMember[],
   prerelease: string | undefined,
 ): PlannedVersion[] {
   const planned: PlannedVersion[] = []
+  const released = releasedVersions(family, root, members)
   for (const member of members) {
-    const tagged = lastTaggedVersion(family, member)
+    const tagged = released.get(member.directory)
     const to = nextVendorVersion(member.version, tagged, prerelease)
     planned.push({
-      manifestPath: join(member.directory, 'package.json'),
+      manifestPath: `${member.directory}/package.json`,
       label: member.directory,
       from: member.version,
       to,
@@ -334,7 +386,7 @@ function main(): void {
     if (values.prerelease !== undefined && !/^[0-9A-Za-z.-]+$/.test(values.prerelease)) {
       throw new Error(`--prerelease must be a semver prerelease identifier, got ${values.prerelease}`)
     }
-    planned = planPerPackage(family, members, values.prerelease)
+    planned = planPerPackage(family, root, members, values.prerelease)
   }
 
   if (planned.length === 0) {
@@ -345,7 +397,8 @@ function main(): void {
   const dryRun = values['dry-run']
   if (!dryRun) {
     for (const entry of planned) writeVersion(root, entry.manifestPath, entry.from, entry.to)
-    capture('pnpm', ['install', '--lockfile-only'])
+    const [pnpm, ...pnpmArgs] = pnpmCommand()
+    capture(pnpm, [...pnpmArgs, 'install', '--lockfile-only'])
   }
 
   const summary = sharedVersion
